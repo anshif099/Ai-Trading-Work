@@ -71,7 +71,7 @@ test('Production validation requires a passing report for the exact strategy and
   const rejected=new Agent(ledger,undefined,[]);
   assert.equal(rejected.validated(instrument,'EMA crossover'),false);
   const approved=new Agent(ledger,undefined,[{approved:true,symbol:'BTC',strategy:'EMA crossover',
-    allocationPct:1,quality:false}]);
+    allocationPct:1,mode:'BALANCED'}]);
   assert.equal(approved.validated(instrument,'EMA crossover'),true);
   ledger.state.settings.allocationPct=10;
   assert.equal(approved.validated(instrument,'EMA crossover'),false);
@@ -135,8 +135,7 @@ test('Five-minute trend confirmation excludes partial buckets and missing minute
 test('One-second scans, warm-up, immediate START, subsequent fill and protective exit after STOP',()=>{
   const ledger=new Ledger(':memory:');
   ledger.state.settings.allocationPct=50;
-  ledger.state.settings.qualityMode=true;
-  const agent=new Agent(ledger);
+  const agent=new Agent(ledger,undefined,[{approved:true,symbol:'BTC',strategy:'EMA trend following',mode:'BALANCED',allocationPct:50}]);
   agent.instruments.set(instrument.key,instrument);
   agent.feed={connected:true,provider:'CoinDCX',label:'CoinDCX INR spot'};
   const bars=Array.from({length:345},(_,i)=>{
@@ -152,7 +151,16 @@ test('One-second scans, warm-up, immediate START, subsequent fill and protective
   const warmed=agent.snapshot(now+1000);
   assert.equal(warmed.scanCycles,2);
   assert.equal(warmed.opportunities[0].trend,'BULLISH');
+  assert.equal(warmed.scanDiagnostics.valid,1);
+  assert.equal(warmed.opportunities[0].strategy,'EMA trend following');
   assert.equal(warmed.opportunities[0].eligible,true,warmed.opportunities[0].entryStatus);
+  ledger.state.settings.allocationPct=1;
+  agent.monitor(now+1000,true);
+  const blocked=agent.snapshot(now+1000).scanDiagnostics;
+  assert.equal(blocked.counts.minimum_order,1);
+  assert.ok(blocked.pairs[0].minimum.amount>100);
+  assert.equal(blocked.valid,0);
+  ledger.state.settings.allocationPct=50;
   assert.equal(ledger.state.orders.length,0);
   agent.control('START',now+1100);
   assert.equal(ledger.state.startedTradingAt,now+1100);
@@ -220,14 +228,14 @@ test('Daily limits default empty, trigger protective exits, and expire at midnig
   ledger.db.close();
 });
 
-test('Liquidity ranking selects 20 active INR markets and retains a held pair',async()=>{
-  const rows=Array.from({length:23},(_,i)=>({pair:'I-TEST'+i+'_INR',coindcx_name:'TEST'+i+'INR',base_currency_short_name:'INR',
-    target_currency_short_name:'TEST'+i,status:i===22?'inactive':'active',min_quantity:1,step:1,min_notional:100}));
+test('Liquidity ranking selects up to 50 active INR markets and retains a held pair',async()=>{
+  const rows=Array.from({length:53},(_,i)=>({pair:'I-TEST'+i+'_INR',coindcx_name:'TEST'+i+'INR',base_currency_short_name:'INR',
+    target_currency_short_name:'TEST'+i,status:i===52?'inactive':'active',min_quantity:1,step:1,min_notional:100}));
   const provider=new CoinDCX(new AbortController().signal,async(url)=>Response.json(url.endsWith('ticker')
     ? rows.map((r,i)=>({market:r.coindcx_name,volume:i+1,last_price:10})) : rows));
-  const result=await provider.discover([],{limit:20,required:['COINDCX:TEST0']});
-  assert.equal(result.length,20);
+  const result=await provider.discover([],{limit:50,required:['COINDCX:TEST0']});
+  assert.equal(result.length,50);
   assert.equal(result[0].symbol,'TEST0');
-  assert.equal(result[1].symbol,'TEST21');
-  assert.ok(result.every(row=>row.symbol!=='TEST22'));
+  assert.equal(result[1].symbol,'TEST51');
+  assert.ok(result.every(row=>row.symbol!=='TEST52'));
 });

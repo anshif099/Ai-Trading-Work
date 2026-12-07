@@ -9,6 +9,7 @@ import { Ledger, dayOf } from './ledger.mjs';
 import { Agent } from './agent.mjs';
 import { Credentials } from './credentials.mjs';
 import { strategies } from './strategy.mjs';
+import { spotModes, spotStrategies } from './spot-strategy.mjs';
 import { providerNames } from './providers.mjs';
 import { widgetCsp, widgetPage } from './widgets.mjs';
 
@@ -47,7 +48,7 @@ const csrf = randomUUID();
 const types = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8',
   css: 'text/css; charset=utf-8', woff: 'font/woff', woff2: 'font/woff2' };
 const numberOptions = {
-  maxPositions: [1,20,true], maxRisk: [0.01,10000],
+  maxPositions: [1,20,true], maxRisk: [0.01,10000], cryptoWatchlistSize:[1,50,true],
   dailyTrades: [1,100,true], minNetRR:[1,10], stop: [0.1,10],
   target: [0.2,30], trailing: [0,10], frequency: [1,120,true], cooldown: [1,360,true],
   lossStreak: [1,10,true], bseRate: [0,1], cryptoStop:[0.1,10], cryptoTarget:[0.2,30]
@@ -74,6 +75,16 @@ function settings(input) {
   if (!Array.isArray(input.strategies) || input.strategies.some(name => !strategies.includes(name))) throw new Error('Unknown strategy.');
   if (!providerNames.includes(input.provider)) throw new Error('Choose a supported data provider.');
   result.provider = input.provider;
+  if (Object.hasOwn(input,'strategyMode')) {
+    if (!spotModes.includes(input.strategyMode)) throw new Error('Choose a supported spot strategy mode.');
+    result.strategyMode=input.strategyMode;
+  }
+  if (Object.hasOwn(input,'spotStrategies')) {
+    if (!Array.isArray(input.spotStrategies)||input.spotStrategies.some(name=>!spotStrategies.includes(name))) {
+      throw new Error('Choose supported spot entry strategies.');
+    }
+    result.spotStrategies=[...new Set(input.spotStrategies)];
+  }
   if (Object.hasOwn(input,'qualityMode')) {
     if (typeof input.qualityMode!=='boolean') throw new Error('Choose a valid strategy mode.');
     result.qualityMode=input.qualityMode;
@@ -176,6 +187,7 @@ const server = createServer(async (request,response) => {
         agent.lastScans.clear();
         agent.entryAttempts.clear();
       } else if (path === '/api/settings') {
+        const previousSize=ledger.state.settings.cryptoWatchlistSize;
         const next = settings(input);
         const switched = next.provider !== ledger.state.settings.provider;
         const changed = JSON.stringify(next.universe) !== JSON.stringify(ledger.state.settings.universe);
@@ -185,7 +197,8 @@ const server = createServer(async (request,response) => {
         ledger.commit();
         agent.lastSignals.clear();
         agent.lastScans.clear();
-        if (!agent.crypto && switched) await useProvider(next.provider);
+        if (agent.crypto && next.cryptoWatchlistSize!==previousSize) await useProvider(next.provider);
+        else if (!agent.crypto && switched) await useProvider(next.provider);
         else if (!agent.crypto && changed) await useProvider(next.provider);
       } else if (path === '/api/connection') {
         const name = input.provider ?? ledger.state.settings.provider;
@@ -251,7 +264,7 @@ try {
   await mkdir(directory,{ recursive: true });
   ledger = new Ledger(resolve(directory,'tradeguard.sqlite'));
   const validation=await readFile(resolve(directory,'strategy-validation.json'),'utf8').then(JSON.parse).catch(()=>null);
-  agent=new Agent(ledger,undefined,validation?.version===1&&validation.feeModel==='coindcx-general-inr-v1'
+  agent=new Agent(ledger,undefined,validation?.version===2&&validation.feeModel==='coindcx-general-inr-v1'
     &&Array.isArray(validation.perStrategy)?validation.perStrategy:[]);
   // Migrate the former automatic Upstox selection only if it was never configured.
   if (ledger.state.settings.provider === 'Upstox' && !ledger.state.settings.providerSelected) {

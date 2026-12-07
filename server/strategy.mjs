@@ -50,6 +50,7 @@ export function analyze(bars,tick,enabled,dayOf,adaptive=false) {
   const indicators = { ema9: fast, ema21: slow, ema50: long, rsi: rsiNow, macd, macdSignal,
     vwap, atr, relativeVolume, support, resistance, momentum, spread, breakout, trendStrength:strength,
     volatility:100*atr/last.close, turnover:volume*last.close,close:last.close,rsiPrevious:rsiBefore,
+    previousLow:previous.low,previousClose:previous.close,
     falseBreakout:last.high>resistance && last.close<=resistance };
   const rules = [
     [ema9.at(-2) <= ema21.at(-2) && fast > slow, 'EMA 9 crossed above EMA 21.'],

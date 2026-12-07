@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { strategies } from './strategy.mjs';
+import { spotStrategies } from './spot-strategy.mjs';
 
 const dateFormat = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', dateStyle: 'short' });
 export const dayOf = time => dateFormat.format(time);
@@ -9,7 +10,8 @@ export const defaults = {
   startingCapital: 1000, maxPositions: 2, maxRisk: 10,
   dailyTrades: 10, allocationPct:1, minNetRR:2, qualityMode:false, stop:0.8,target:3,trailing:0.8,
   cooldown: 20, lossStreak: 2, frequency: 10, autoScan: true, sound: false,
-  provider: 'None', marketMode:'crypto', cryptoStop:1, cryptoTarget:6, strategies,
+  provider:'None',marketMode:'crypto',cryptoStop:1,cryptoTarget:6,strategies,
+  strategyMode:'BALANCED',spotStrategies,cryptoWatchlistSize:50,
   universe: ['NSE:SBIN','NSE:ITC','NSE:TATAPOWER','NSE:ONGC','NSE:COALINDIA',
     'NSE:NTPC','NSE:POWERGRID','NSE:BHEL','NSE:IOC','NSE:NHPC','NSE:PNB','NSE:CANBK']
 };
@@ -202,6 +204,14 @@ export class Ledger {
   allocation(now) {
     return Math.floor((this.wallet(now).equity*this.state.settings.allocationPct)+1e-8)/100;
   }
+  minimumOrder(tick,instrument) {
+    if (instrument.marketType!=='crypto') return null;
+    if (!(tick?.ask>0)) return {amount:instrument.minNotional,estimated:false};
+    const price=buyPrice(tick), step=instrument.quantityStep;
+    const qty=Math.ceil(Math.max(instrument.minQuantity,instrument.minNotional/price)/step-1e-9)*step;
+    const gross=money(price*qty);
+    return {amount:money(gross+spotCharges(gross,'BUY','TAKER').fee),estimated:true};
+  }
   cancel(side, reason, now = Date.now()) {
     for (const order of pending(this.state, side)) Object.assign(order, { status: 'CANCELLED', reason, updated: now });
   }
@@ -234,9 +244,8 @@ export class Ledger {
   plan(tick, instrument, available, price = buyPrice(tick), maxQty = Infinity, now = tick.time) {
     const c = this.state.settings;
     const crypto = instrument.marketType === 'crypto';
-    if (!Number.isFinite(price) || !(tick.bid > 0 && tick.ask >= tick.bid) || (tick.ask-tick.bid)/tick.price > 0.0035) {
-      return { reason: 'Bid/ask missing or spread exceeds 0.35%.' };
-    }
+    if (!Number.isFinite(price)||!(tick.bid>0&&tick.ask>=tick.bid)) return {code:'low_liquidity',reason:'No executable two-sided order book.'};
+    if ((tick.ask-tick.bid)/tick.price>0.0035) return {code:'high_spread',reason:'Bid–ask spread exceeds 0.35%.'};
     const stop = Math.floor(price * (1 - (crypto?c.cryptoStop:c.stop)/100)*100) / 100;
     const target = Math.ceil(price * (1 + (crypto?c.cryptoTarget:c.target)/100)*100) / 100;
     if (stop <= 0) return { reason: 'Stop falls below the minimum executable price.' };
@@ -253,19 +262,33 @@ export class Ledger {
     const minQty=crypto?Math.max(instrument.minQuantity,instrument.minNotional/price):1;
     const minUnits=Math.ceil(minQty/step-1e-9);
     const smallest=money(price*minUnits*step);
-    if (units<minUnits || smallest+fee(smallest,'BUY')>cap) {
-      return { reason:crypto?'MINIMUM ORDER VALUE NOT MET · Required ₹'+money(smallest+fee(smallest,'BUY')).toFixed(2)+
-        ' including entry fees. Available allocation ₹'+cap.toFixed(2)+'.':'Whole-share cost exceeds available allocation.' };
+    const required=money(smallest+fee(smallest,'BUY'));
+    if (required>this.allocation(now)) {
+      return { code:'minimum_order',reason:crypto?'MINIMUM ORDER VALUE NOT MET · Required ₹'+required.toFixed(2)+
+        ' including entry fees. Allocation ₹'+this.allocation(now).toFixed(2)+'.':'Whole-share cost exceeds available allocation.' };
     }
+    if (units<minUnits || required>cap) return {code:'insufficient_capital',reason:'Required ₹'+required.toFixed(2)+
+      ' including entry fees. Free cash after reservations ₹'+available.toFixed(2)+'.'};
     const targetFill=sellPrice({bid:target-spread/2});
     // Crypto sizing is linear. Bound any downward search needed for paise rounding.
     const lowerBound=crypto?Math.max(minUnits,maxUnits-32):minUnits;
+    let rejection={code:'risk_reward',reason:'Estimated stop loss exceeds the configured risk budget.'};
     for (let count=maxUnits;count>=lowerBound;count--) {
       const qty=Number((count*step).toFixed(12));
       const gross=money(price*qty), exitGross=money(stopFill*qty), targetGross=money(targetFill*qty);
       const cost=money(gross+fee(gross,'BUY'));
       const risk=money(cost-exitGross+fee(exitGross,'SELL'));
       const reward=money(targetGross-fee(targetGross,'SELL')-cost);
+      if (!(tick.askQuantity>=qty&&tick.bidQuantity>=qty)) {
+        rejection={code:'low_liquidity',reason:'Visible bid or ask quantity is below the rounded order size.'};
+      } else if (reward<=0) {
+        rejection={code:'insufficient_net_profit',reason:'Estimated net profit is '+reward.toFixed(2)+' INR after fees and modeled execution costs.'};
+      } else if (risk>c.maxRisk || risk<=0 || reward<c.minNetRR*risk) {
+        rejection={code:'risk_reward',reason:'Estimated risk ₹'+risk.toFixed(2)+' / net reward ₹'+reward.toFixed(2)+
+          '. Requires at least '+c.minNetRR+':1 and at most ₹'+c.maxRisk.toFixed(2)+' downside.'};
+      } else if (cost>cap) {
+        rejection={code:'insufficient_capital',reason:'Rounded order including fees exceeds the allowed investment.'};
+      }
       if (cost<=cap && risk<=c.maxRisk && risk>0 && reward>=c.minNetRR*risk && tick.askQuantity>=qty && tick.bidQuantity>=qty) {
         const entryFee=fee(gross,'BUY'), exitFee=fee(targetGross,'SELL');
         const exitAtCost=crypto?(cost+.01)/(1-rate):cost+fee(cost+fee(cost,'SELL'),'SELL')+.01;
@@ -276,7 +299,7 @@ export class Ledger {
           grossReward:money(targetGross-gross),reward,netRR:reward/risk,breakEven};
       }
     }
-    return {reason:'Order-book depth, estimated risk or net '+c.minNetRR+':1 reward requirement failed.'};
+    return rejection;
   }
   submit(tick, instrument, strategy, now) {
     const s = this.state;

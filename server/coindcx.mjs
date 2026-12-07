@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { io } from 'socket.io-client';
 
 export const cryptoUniverse = ['COINDCX:BTC','COINDCX:ETH','COINDCX:SOL','COINDCX:XRP','COINDCX:DOGE'];
-export const cryptoPairLimit = 20;
+export const cryptoPairLimit = 50;
 const api = 'https://api.coindcx.com';
 const unpack = packet => typeof packet?.data === 'string' ? JSON.parse(packet.data) : packet?.data ?? packet;
 const recent = (time,now) => time > 0 && time <= now + 3000 && now - time <= 15000;
@@ -114,6 +114,10 @@ export class CoinDCX {
     if (this.signal.aborted) return;
     const aliases = new Map(this.instruments.flatMap(row=>[[row.key,row.key],[row.feedSymbol,row.key]]));
     const books = new Map(), lastTrades = new Map();
+    const subscriptions=Object.fromEntries(keys.map(key=>[key,{}]));
+    const lastPolled=new Map();
+    const publish=()=>this.diagnostics({subscriptions});
+    publish();
     let socket, attempts=0, lastSocketTrade=0, ready=false, nextSocketAttempt=0, socketOpened=0;
     const setReady=()=>{
       if (!ready) { ready=true; onStatus('subscribed'); }
@@ -162,7 +166,10 @@ export class CoinDCX {
       current.on('connect',()=>{
         socketOpened=Date.now();
         this.diagnostics({ websocket:'CONNECTED',wsError:'' });
-        for (const key of keys) for (const suffix of ['@trades','@orderbook@20','_1m']) current.emit('join',{channelName:key+suffix});
+        for (const key of keys) {
+          subscriptions[key].requested=socketOpened;
+          for (const suffix of ['@trades','@orderbook@20','_1m']) current.emit('join',{channelName:key+suffix});
+        }
       });
       current.on('candlestick',packet=>{
         if (socket!==current) return;
@@ -170,13 +177,17 @@ export class CoinDCX {
         try { data=unpack(packet); } catch { return; }
         const key=aliases.get(data?.s) ?? aliases.get(data?.channel?.replace(/_1m$/,''));
         if (!key || data.i!=='1m' || data.x!==true) return;
+        subscriptions[key].candle=Date.now();
         onFrame({time:Number(data.eT)||Date.now(),ticks:[],closedBars:[{key,
           time:Number(data.t),open:Number(data.o),high:Number(data.h),low:Number(data.l),close:Number(data.c),volume:Number(data.v)}]});
       });
       current.on('depth-snapshot',packet=>{
         try {
           const data=unpack(packet),key=aliases.get(data?.s);
-          if (socket===current && key) storeBook(key,{time:Number(data.ts),bids:data.bids,asks:data.asks});
+          if (socket===current && key) {
+            subscriptions[key].book=Date.now();
+            storeBook(key,{time:Number(data.ts),bids:data.bids,asks:data.asks});
+          }
         } catch { /* Ignore malformed public book messages. */ }
       });
       current.on('new-trade',packet=>{
@@ -184,18 +195,20 @@ export class CoinDCX {
         let data;
         try { data=unpack(packet); } catch { return; }
         for (const trade of Array.isArray(data)?data:[data]) {
-          if (aliases.has(trade?.s) && recent(Number(trade.T),Date.now()) && Number(trade.p)>0 && Number(trade.q)>0) {
+          const key=aliases.get(trade?.s);
+          if (key && Number(trade.T)>0 && Number(trade.p)>0 && Number(trade.q)>0) subscriptions[key].trade=Date.now();
+          if (key && recent(Number(trade.T),Date.now()) && Number(trade.p)>0 && Number(trade.q)>0) {
             lastSocketTrade=Date.now();
             this.diagnostics({ websocket:'STREAMING',wsError:'' });
           }
-          sendTrade(aliases.get(trade?.s),trade,'WebSocket');
+          sendTrade(key,trade,'WebSocket');
         }
       });
       current.connect();
     };
     const abort=()=>{const current=socket;socket=null;current?.disconnect();};
     this.signal.addEventListener('abort',abort,{once:true});
-    let nextPoll=0, cursor=0;
+    let nextPoll=0;
     try {
       while (!this.signal.aborted) {
         const now=Date.now();
@@ -208,10 +221,11 @@ export class CoinDCX {
         if (!socket && now>=nextSocketAttempt) connectSocket();
         if (now>=nextPoll && now>=this.retryAt) {
           const fallback=!lastSocketTrade || now-lastSocketTrade>12000;
-          const rotated=[...keys.slice(cursor),...keys.slice(0,cursor)];
-          cursor=(cursor+4)%keys.length;
-          const marketKeys=(fallback ? rotated : rotated.filter(key=>now-(lastTrades.get(key)?.time??0)>12000)).slice(0,4);
-          const bookKeys=(fallback?marketKeys:[...marketKeys,...rotated]).filter(key=>now-(books.get(key)?.time??0)>7000);
+          const rotated=[...keys].sort((a,b)=>(lastPolled.get(a)??0)-(lastPolled.get(b)??0));
+          const marketKeys=rotated.filter(key=>fallback||now-(lastTrades.get(key)?.time??0)>12000).slice(0,4);
+          for (const key of marketKeys) lastPolled.set(key,now);
+          const bookKeys=[...marketKeys,...keys.filter(key=>now-(lastTrades.get(key)?.time??0)<12000)]
+            .filter(key=>now-(books.get(key)?.time??0)>7000);
           const booked=await Promise.allSettled([...new Set(bookKeys)].slice(0,4)
             .map(async key=>storeBook(key,await this.book(key))));
           if (this.signal.aborted) break;
@@ -230,9 +244,17 @@ export class CoinDCX {
           }
           for (const result of success) {
             const {key,rows:trades}=result.value;
-            if (trades.length) sendTrade(key,trades[0],'REST polling');
+            if (trades.length) {
+              subscriptions[key].restTrade=Number(trades[0].T);
+              const sub=subscriptions[key];
+              if (socket?.connected && recent(sub.restTrade,now)&&now-(sub.trade??0)>45000&&now-(sub.tradeRequested??sub.requested)>45000) {
+                sub.tradeRequested=now;
+                socket.emit('join',{channelName:key+'@trades'});
+              }
+              sendTrade(key,trades[0],'REST polling');
+            }
           }
-          nextPoll=Date.now()+8000;
+          nextPoll=now+4000;
         }
         await delay(1000,null,{signal:this.signal}).catch(()=>{});
       }

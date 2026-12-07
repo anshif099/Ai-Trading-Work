@@ -4,6 +4,11 @@ import { localCalendar } from './calendar.mjs';
 import { dayOf, isFresh, money } from './ledger.mjs';
 import { analyze, fiveMinuteTrend, qualityGate } from './strategy.mjs';
 import { cryptoPairLimit, cryptoUniverse } from './coindcx.mjs';
+import { spotEntries } from './spot-strategy.mjs';
+
+const rejectionCodes=['minimum_order','insufficient_capital','stale_data','high_spread','low_liquidity',
+  'insufficient_volume','strategy_conditions','insufficient_net_profit','risk_reward','disabled_strategies',
+  'missing_history','configuration','unvalidated_strategy','risk_controls'];
 
 const days = 86400000;
 const sessionDate = (now, offset) => dayOf(now + offset*days);
@@ -27,6 +32,8 @@ export class Agent {
     this.subscriptionKeys = new Map();
     this.liveCandles = new Map();
     this.scanCycles=0;
+    this.detectedSpotSignals=0;
+    this.lastMatchedBars=new Map();
     this.technicalCache=new Map();
     this.entryAttempts=new Map();
     this.opportunities=[];
@@ -41,7 +48,7 @@ export class Agent {
     const s=this.ledger.state.settings;
     return s.cryptoStop===1&&s.cryptoTarget===6&&s.trailing===0.8&&s.minNetRR===2
       && this.validation.some(row=>row.approved&&row.symbol===instrument.symbol&&row.strategy===strategy&&
-        row.quality===s.qualityMode&&row.allocationPct===s.allocationPct);
+        row.mode===s.strategyMode&&row.allocationPct===s.allocationPct);
   }
   connect(token, name = this.ledger.state.settings.provider) {
     this.token = token;
@@ -116,7 +123,7 @@ export class Agent {
         const required=Object.values(this.ledger.state.positions).map(p=>p.exchange+':'+p.symbol);
         const names = [...new Set([...this.universe(),...required])];
         const discovered = await provider.discover(names,this.crypto&&this.feed.provider==='CoinDCX'
-          ? {limit:cryptoPairLimit,required} : undefined);
+          ? {limit:Math.min(this.ledger.state.settings.cryptoWatchlistSize,cryptoPairLimit),required} : undefined);
         if (signal.aborted) return;
         const previous = this.ledger.state.instruments || [];
         const bySymbol = new Map([...previous,...Object.values(this.ledger.state.positions)]
@@ -349,12 +356,17 @@ export class Agent {
     const open = exchange => this.feed.connected && !!this.session(exchange, now);
     const ranked = [];
     const watchlist=new Set(this.universe());
+    const spot=this.crypto&&this.validation!==null;
+    const allocation=spot?this.ledger.allocation(now):null;
     for (const [key,instrument] of this.instruments) {
       if (!watchlist.has(instrument.exchange+':'+instrument.symbol)) continue;
       const tick=this.ticks.get(key);
+      const fresh=isFresh(tick,now);
+      const minimum=spot?this.ledger.minimumOrder(fresh?tick:null,instrument):null;
       if (!open(instrument.exchange) || !isFresh(tick,now)) {
-        ranked.push({...instrument,action:'SKIP',eligible:false,score:0,
-          entryStatus:!this.feed.connected?'Market data disconnected.':!open(instrument.exchange)?'Market session is closed.':'Waiting for a fresh market trade.'});
+        ranked.push({...instrument,action:'SKIP',eligible:false,score:0,minimum,rejectionCode:'stale_data',
+          entryStatus:!this.feed.connected?'Market data disconnected.':!open(instrument.exchange)?'Market session is closed.'
+            :tick?'Latest genuine trade is '+Math.max(0,Math.floor((now-tick.time)/1000))+'s old or arrived late.':'No genuine market trade received for this pair.'});
         continue;
       }
       if (!force && !this.crypto && now - (this.lastScans.get(key) ?? 0) < settings.frequency*1000) {
@@ -384,31 +396,62 @@ export class Agent {
       const session = this.instrumentSession(instrument,tick,now);
       const marketTrend=cached.marketTrend?.time&&now-cached.marketTrend.time>=1800000
         ? {state:'STALE',reason:'The newest complete 15-minute candle is stale.'}:cached.marketTrend;
-      const quality=result.action!=='BUY'||!this.crypto?'':adaptive?qualityGate(result,trend,marketTrend,tick)
+      let selection;
+      if (spot) {
+        selection=spotEntries(result.indicators,trend,marketTrend,tick,settings.spotStrategies,settings.strategyMode);
+        if (!bars.length || now-bars.at(-1).time>180000) {
+          selection={matches:[],signals:[],code:'missing_history',reason:'No recent completed 1-minute candles.'};
+        }
+        const match=selection.matches.find(candidate=>this.validated(instrument,candidate.strategy))??selection.matches[0];
+        Object.assign(result,match?{strategy:match.strategy,action:'BUY',reason:match.strategy+' matched its entry rules.'}
+          :{action:'SKIP',strategy:null,reason:selection.reason});
+      }
+      const quality=spot||result.action!=='BUY'||!this.crypto?'':adaptive?qualityGate(result,trend,marketTrend,tick)
         :trend.state!=='BULLISH'?trend.reason:'';
       const entry=result.action==='BUY'?this.ledger.assessEntry(tick,instrument,now):null;
       const plan = result.action!=='BUY'?null:entry?.reason?.startsWith('MINIMUM ORDER VALUE NOT MET')?entry:quality?{reason:quality}
         : !session || now>=session.end-300000 ? {reason:'Entry window closed for this instrument.'}
         : this.entryAttempts.has(key)&&this.entryAttempts.get(key)===bar ? {reason:'An entry was already submitted for this 1-minute candle.'}
         : entry?.qty&&!this.validated(instrument,result.strategy)
-          ? {reason:'Historical validation has not established positive net expectancy for these settings.',estimate:entry}
+          ? {code:'unvalidated_strategy',reason:'This pair and strategy have not passed forward validation for the selected mode and allocation.',estimate:entry}
           : entry;
       const signal={ ...instrument, ...result, price: tick.price, time: now,trend:trend?.state, marketTrend:marketTrend?.state,
-        marketTime: tick.time, bar, plan,eligible:!!plan?.qty,
+        marketTime: tick.time, bar, plan,eligible:!!plan?.qty,minimum,matched:!!selection?.matches.length,
+        strategyChecks:selection?.signals,rejectionCode:!plan?.qty&&(plan?.code??selection?.code??(plan?'risk_controls':null)),
         entryStatus:plan?.qty ? 'Eligible · '+result.reason : plan?.reason??result.reason,
         risk: plan?.reason || (plan ? 'Estimated loss at stop ₹' + plan.risk.toFixed(2) : 'No new exposure'),
         entry: result.reason, exit: plan?.qty ? 'Stop ₹' + plan.stop + ' · Target ₹' + plan.target : null };
       if (result.action==='BUY' && plan?.reason) signal.action='SKIP';
+      if (signal.matched && this.lastMatchedBars.get(key)!==bar) {
+        this.lastMatchedBars.set(key,bar);
+        this.detectedSpotSignals++;
+      }
       ranked.push(signal);
       this.lastSignals.set(key,signal);
-      if (previous?.action!==signal.action || previous?.entryStatus!==signal.entryStatus ||
+      if (previous?.action!==signal.action || (spot?previous?.rejectionCode!==signal.rejectionCode:previous?.entryStatus!==signal.entryStatus) ||
           signal.eligible && previous.bar!==bar) {
         state.signals.push(signal);
         this.ledger.log(signal.symbol+' '+signal.action+' · '+signal.entryStatus,signal.action,now);
       }
     }
-    ranked.sort((a,b)=>Number(b.eligible)-Number(a.eligible) || (b.score??0)-(a.score??0));
+    ranked.sort((a,b)=>Number(b.eligible)-Number(a.eligible) || Number(!!b.matched)-Number(!!a.matched)
+      || (b.score??0)-(a.score??0));
     this.opportunities=ranked;
+    if (spot) {
+      const counts=Object.fromEntries(rejectionCodes.map(code=>[code,0]));
+      const pairs=ranked.map(row=>{
+        const codes=new Set(row.rejectionCode?[row.rejectionCode]:[]);
+        if (row.minimum?.amount>allocation) codes.add('minimum_order');
+        if (row.minimum?.amount>this.ledger.state.cash) codes.add('insufficient_capital');
+        for (const code of codes) counts[code]=(counts[code]??0)+1;
+        const subscription=this.feed.diagnostics?.subscriptions?.[row.providerKey??row.key];
+        return {key:row.key,symbol:row.symbol,eligible:row.eligible,matched:row.matched,
+          reason:row.entryStatus,minimum:row.minimum,codes:[...codes],subscription,strategyChecks:row.strategyChecks,
+          expectedNet:(row.plan?.estimate??row.plan)?.reward,roundTripCost:(row.plan?.estimate??row.plan)?.roundTrip};
+      });
+      this.scanDiagnostics={mode:settings.strategyMode,counts,pairs,detected:this.detectedSpotSignals,valid:pairs.filter(row=>row.eligible).length,
+        rejected:pairs.filter(row=>row.matched&&!row.eligible).length};
+    } else this.scanDiagnostics=null;
   }
   control(action, now = Date.now()) {
     if (action === 'START') {
@@ -510,6 +553,7 @@ export class Agent {
     return { time: now, uptime:Math.floor(Math.max(0,now-this.started)/1000), mode: s.mode, tradeCount:s.trades.length,
       scanCycles:this.scanCycles, startedTradingAt:s.startedTradingAt, stoppedTradingAt:s.stoppedTradingAt,lastTradeAt:s.lastFillTime,
       opportunities:this.opportunities.slice(0,5),noTradeReason:this.noTradeReason,
+      scanDiagnostics:this.scanDiagnostics,validationResults:this.validation?.filter(row=>row.mode===s.settings.strategyMode)??[],
       estimatedTrade:this.opportunities.find(o=>o.plan?.qty)?.plan??this.opportunities.find(o=>o.plan?.estimate)?.plan.estimate,
       validatedStrategies:this.validation?.filter(row=>row.approved).length??0,dailyLimits:this.ledger.dailyLimits(now),
       allocation:this.ledger.allocation(now),tradeAnalysis,

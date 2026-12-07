@@ -154,7 +154,16 @@ const options = [['Minimum net reward / risk','minNetRR'],
  ['Max positions','maxPositions'],['Max estimated risk','maxRisk'],
  ['Max daily entries','dailyTrades'],['Equity scan interval (s)','frequency'],['Stop-loss (%)','stop'],['Take-profit (%)','target'],
  ['Trailing stop (%)','trailing'],['Cooldown (min)','cooldown'],['Consecutive losses','lossStreak'],['BSE turnover fee (%)','bseRate'],
- ['Crypto stop-loss (%)','cryptoStop'],['Crypto take-profit (%)','cryptoTarget']];
+ ['Crypto stop-loss (%)','cryptoStop'],['Crypto take-profit (%)','cryptoTarget'],['Crypto watchlist size (1–50)','cryptoWatchlistSize']];
+
+const spotStrategyNames=['Momentum breakout','EMA trend following','VWAP pullback','RSI reversal','Volume breakout','Support and resistance'];
+const rejectionLabels={
+  minimum_order:'Below order minimum', insufficient_capital:'Insufficient cash', stale_data:'Stale trade data',
+  high_spread:'High spread', low_liquidity:'Low liquidity', insufficient_volume:'Insufficient volume',
+  strategy_conditions:'No strategy match', insufficient_net_profit:'Insufficient net profit',risk_reward:'Risk-to-reward',
+  disabled_strategies:'Strategies disabled',missing_history:'Missing candles',configuration:'Invalid configuration',
+  unvalidated_strategy:'Historical validation',risk_controls:'Risk controls'
+};
 
 function Settings({ data, close, request }) {
   const [draft,setDraft] = useState({...data.settings, bseRate:data.settings.bseRate ?? .00375});
@@ -200,10 +209,19 @@ function Settings({ data, close, request }) {
       <div className="settings-grid">{options.map(([label,key])=><label key={key}>{label}<input required type="number" step="any" value={draft[key]??''}
         onChange={e=>setDraft({...draft,[key]:e.target.valueAsNumber})}/></label>)}</div>
       <h3>Scanner</h3><label>Instrument universe<textarea value={universe} onChange={e=>setUniverse(e.target.value)}/></label>
+      <label>Crypto strategy mode <select value={draft.strategyMode??'BALANCED'} onChange={e=>setDraft({...draft,strategyMode:e.target.value})}>
+        <option value="CONSERVATIVE">Conservative</option><option value="BALANCED">Balanced</option>
+        <option value="AGGRESSIVE">Aggressive · higher risk</option>
+      </select></label>
+      <div className="checks">{spotStrategyNames.map(strategy=>{
+        const selected=draft.spotStrategies??spotStrategyNames;
+        return <label key={strategy}><input type="checkbox" checked={selected.includes(strategy)}
+          onChange={e=>setDraft({...draft,spotStrategies:e.target.checked?[...selected,strategy]:selected.filter(s=>s!==strategy)})}/>{strategy}</label>;
+      })}</div>
+      <h3>Equity strategies</h3>
       <div className="checks">{(data.strategyOptions||[]).map(strategy=><label key={strategy}><input type="checkbox" checked={draft.strategies?.includes(strategy)||false}
         onChange={e=>setDraft({...draft,strategies:e.target.checked?[...draft.strategies,strategy]:draft.strategies.filter(s=>s!==strategy)})}/>{strategy}</label>)}
         <label><input type="checkbox" checked={!!draft.sound} onChange={e=>setDraft({...draft,sound:e.target.checked})}/>Sound alerts on fills</label>
-        <label><input type="checkbox" checked={!!draft.qualityMode} onChange={e=>setDraft({...draft,qualityMode:e.target.checked})}/>Enable experimental 15-minute quality rules for paper entries</label>
       </div>
       {error && <p className="negative" role="alert">{error}</p>}
       <footer><button className="primary" disabled={busy}>Save settings</button></footer>
@@ -213,6 +231,40 @@ function Rows({ columns, rows, empty }) {
   return rows.length ? <div className="table-scroll"><table><thead><tr>{columns.map(c=><th key={c}>{c}</th>)}</tr></thead><tbody>
     {rows.map(([key,...values])=><tr key={key}>{values.map((value,i)=><td key={i}>{value}</td>)}</tr>)}
   </tbody></table></div> : <Empty>{empty}</Empty>;
+}
+function ScanDiagnostics({ scan, data }) {
+  return <Panel title="Live trading diagnostics" meta={scan.mode==='AGGRESSIVE'?'AGGRESSIVE · HIGHER RISK':scan.mode} name="opportunities-panel">
+    <dl className="diagnostics-facts opportunity-facts">
+      <div><dt>Agent uptime</dt><dd>{elapsed(data.time-data.uptime*1000,data.time)}</dd></div>
+      <div><dt>Matched pair candles since launch</dt><dd>{scan.detected}</dd></div>
+      <div><dt>Valid entries this scan</dt><dd>{scan.valid}</dd></div>
+      <div><dt>Rejected entry signals this scan</dt><dd>{scan.rejected}</dd></div>
+    </dl>
+    <dl className="diagnostics-facts opportunity-facts">{Object.entries(scan.counts).map(([code,count])=>
+      <div key={code}><dt>{rejectionLabels[code]}</dt><dd>{String(count)}</dd></div>)}</dl>
+    <details open><summary>Pair status and rejection reasons</summary>
+      <Rows columns={['Pair','WebSocket','Required capital','Entry assessment','Round-trip fees','Expected net']} empty="Waiting for the watchlist."
+        rows={scan.pairs.map(pair=>{
+          const sub=pair.subscription;
+          const trade=sub?.requested&&sub.trade>=Math.max(sub.requested,sub.tradeRequested??0);
+          const book=sub?.requested&&sub.book>=sub.requested;
+          const candle=sub?.requested&&sub.candle>=sub.requested;
+          const channels=[trade&&'trades',book&&'book',candle&&'candles'].filter(Boolean);
+          return [pair.key,pair.symbol,channels.length?'Verified · '+channels.join(', '):sub?.requested?'Requested · awaiting data':'Awaiting subscription',
+            pair.minimum?rupee(pair.minimum.amount)+(pair.minimum.estimated?' estimated incl. entry fees':' exchange floor'):'—',
+            <>{pair.reason}{pair.codes.length>0&&<small className="muted"> · {pair.codes.map(code=>rejectionLabels[code]).join(', ')}</small>}
+              {!!pair.strategyChecks?.length&&<details><summary>Strategy checks</summary>{pair.strategyChecks.map(check=>
+                <div key={check.strategy}>{check.strategy} · {check.matched?'Matched':check.reason}</div>)}</details>}</>,
+            rupee(pair.roundTripCost),rupee(pair.expectedNet)];
+        })}/>
+    </details>
+    <details><summary>Historical strategy performance</summary>
+      <Rows columns={['Pair','Strategy','Forward windows','Closed trades','Net after fees','Expectancy per trade','Approval']} empty="No historical validation results loaded."
+        rows={(data.validationResults??[]).map(row=>[row.symbol+row.strategy,row.symbol,row.strategy,row.results.length,
+          row.results.map(r=>r.closed).join(' / '),row.results.map(r=>rupee(r.net)).join(' / '),
+          row.results.map(r=>rupee(r.expectancy)).join(' / '),row.approved?'Approved':row.results.some(r=>r.minimum)?'Below order minimum':'Unapproved'])}/>
+    </details>
+  </Panel>;
 }
 function App() {
   const [data,setData]=useState<any>(initial);
@@ -342,7 +394,7 @@ function App() {
       {[['Market monitoring',ws?data.monitoring??'CONNECTING':'DISCONNECTED'],['Exchange',data.market??'UNVERIFIED'],['IST · UTC+05:30',time(data.time)],
         ['Data source',f.label??(f.provider==='None'?'UNSELECTED':f.provider)??'—'],['Data transport',f.transport??'—'],['Market data',ws?f.health:'DISCONNECTED'],
         ['Fresh scanned pairs',(data.scannedCount??0)+' / '+(crypto?(f.instruments??20):(marketSymbols.length||'—'))],['Last market update',time(data.lastMarketUpdate)],
-        ['Signals detected',data.signalCount??'—'],['Paper execution',tradingStatus],['Chart engine','LIGHTWEIGHT CHARTS'],
+        ['Signals detected',crypto?(data.scanDiagnostics?.detected??'—'):(data.signalCount??'—')],['Paper execution',tradingStatus],['Chart engine','LIGHTWEIGHT CHARTS'],
         ['Open positions',data.positions.length],['Total trades',data.tradeCount??'—'],['Net P&L',rupee(w.all)],['System uptime',uptime]]
         .map(([label,value])=><div key={label}><small>{label}</small><strong>{value}</strong></div>)}
     </div>
@@ -385,7 +437,7 @@ function App() {
         <p>{d.reason}</p><p className="muted">Entry · {d.entry??'—'}<br/>Exit · {d.exit??'—'}<br/>Risk · {d.risk??'—'}{d.execution&&<><br/>Order · {d.execution}</>}</p>
         {d.indicators && <details><summary>Technical indicators</summary><dl className="facts">{Object.entries(d.indicators).map(([k,v])=><React.Fragment key={k}><dt>{k}</dt><dd>{typeof v==='boolean'?String(v):fmt(v)}</dd></React.Fragment>)}</dl></details>}</div>
         : <Empty>Waiting for eligible market data and completed candles.</Empty>}</Panel>
-      <Panel title="Top five opportunities" meta={crypto?(data.settings.qualityMode?'1M · 5M · 15M ENTRY FILTERS':'1M · 5M ENTRY FILTERS · 15M REFERENCE'):'EQUITY SCANNER'} name="opportunities-panel">
+      <Panel title="Top five opportunities" meta={crypto?'1M ENTRIES · 5M AND 15M TRENDS':'EQUITY SCANNER'} name="opportunities-panel">
         <dl className="diagnostics-facts opportunity-facts">
           <div><dt>{data.stoppedTradingAt?'Last run duration':'Elapsed since Start'}</dt><dd>{elapsed(data.startedTradingAt,data.stoppedTradingAt??data.time)}</dd></div>
           <div><dt>Since last fill</dt><dd>{elapsed(data.lastTradeAt,data.time)}</dd></div>
@@ -398,6 +450,7 @@ function App() {
             <span className={signalColor(candidate.action)}>{candidate.action}</span>,candidate.trend??'—',candidate.marketTrend??'—',candidate.score??'—',candidate.strategy??'—',
             candidate.reason&&candidate.reason!==candidate.entryStatus?<span title={candidate.reason}>{candidate.entryStatus}</span>:candidate.entryStatus])}/>
       </Panel>
+      {crypto&&data.scanDiagnostics&&<ScanDiagnostics scan={data.scanDiagnostics} data={data}/>}
       <MarketChart instrument={selectedInstrument} symbol={chartSymbol} choices={choices} onSelect={setExecutionSymbol} connected={ws}/>
       <Panel title="Market heatmap" meta={crypto?'CRYPTO INR SPOT':'CASH EQUITIES'} name="heat-panel"><Rows columns={['Symbol','Price',crypto?'1h Δ %':'Δ %',crypto?'1h vol.':'Vol.','Mom.','1m trend','Signal','Source / IST']}
         empty="Verify the provider to load the instrument universe." rows={data.instruments.map(i=>[i.key,
