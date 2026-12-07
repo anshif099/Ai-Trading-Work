@@ -1,0 +1,6 @@
+node_modules/
+.npm-cache/
+data/
+public/app.js
+public/app.css
+public/*.woff*

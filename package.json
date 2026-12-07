@@ -1,0 +1,28 @@
+{
+  "name": "tradeguard-ai",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "npm run build && npm start",
+    "build": "esbuild web/app.tsx --bundle --loader:.woff2=file --loader:.woff=file --outfile=public/app.js",
+    "start": "node server/main.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.3.0",
+    "esbuild": "0.28.2",
+    "lightweight-charts": "5.0.9",
+    "protobufjs": "7.6.6",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "socket.io-client": "4.8.1",
+    "ws": "8.23.1"
+  },
+  "overrides": {
+    "@types/node": "24.13.6",
+    "undici-types": "7.24.6"
+  }
+}
