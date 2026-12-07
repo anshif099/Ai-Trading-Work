@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "npm run build && npm start",
     "build": "esbuild web/app.tsx --bundle --loader:.woff2=file --loader:.woff=file --outfile=public/app.js",
+    "build:vercel": "node web/build-vercel.mjs",
     "start": "node server/main.mjs",
     "test": "node --test"
   },

@@ -5,6 +5,9 @@ import './terminal.css';
 import { TradingViewDeck, Widget } from './tradingview';
 import { MarketChart } from './market-chart';
 
+declare const __HOSTED_PREVIEW__: boolean;
+const hostedPreview=typeof __HOSTED_PREVIEW__!=='undefined'&&__HOSTED_PREVIEW__;
+
 const INR = new Intl.NumberFormat('en-IN',{ style:'currency', currency:'INR' });
 const clock = new Intl.DateTimeFormat('en-IN',{ timeZone:'Asia/Kolkata', hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false });
 const dateTime = new Intl.DateTimeFormat('en-IN',{ timeZone:'Asia/Kolkata', dateStyle:'medium',timeStyle:'short' });
@@ -225,6 +228,7 @@ function App() {
   const tone=useRef<AudioContext|null>(null);
   const lastFill=useRef('');
   useEffect(()=>{
+    if (hostedPreview) return;
     let socket,timer,disposed=false;
     const apply = (payload) => {
       if (disposed) return;
@@ -232,17 +236,23 @@ function App() {
       setData({...payload,...meta.current});
     };
     const connect = () => {
-      socket=new WebSocket('ws://'+location.host+'/stream');
+      const endpoint=new URL('/stream',location.href);
+      endpoint.protocol=location.protocol==='https:'?'wss:':'ws:';
+      socket=new WebSocket(endpoint);
       socket.onopen=()=>setWs(true);
       socket.onmessage=e=>apply(JSON.parse(e.data));
       socket.onclose=()=>{if(!disposed){setWs(false);timer=setTimeout(connect,1500);}};
       socket.onerror=()=>socket.close();
     };
-    fetch('/api/state').then(r=>r.json()).then(apply).catch(()=>{if(!disposed)setError('Local backend unavailable.');});
+    fetch('/api/state').then(r=>{
+      if (!r.ok) throw new Error('State unavailable');
+      return r.json();
+    }).then(apply).catch(()=>{if(!disposed)setError('Local backend unavailable.');});
     connect();
     return ()=>{disposed=true;clearTimeout(timer);socket?.close();};
   },[]);
   const request=async(path,value)=>{
+    if (hostedPreview) throw new Error('Trading controls are available in the local terminal.');
     if (!meta.current.csrf) throw new Error('Local session is loading.');
     const response=await fetch(path,{ method:'POST', headers:{ 'Content-Type':'application/json','X-TradeGuard-Token':meta.current.csrf },body:JSON.stringify(value) });
     const result=await response.json();
@@ -322,8 +332,12 @@ function App() {
   return <main>
     <div className="mast"><div className="identity"><div className="brand-mark">TG</div><div><h1>TradeGuard <b>AI</b></h1><p>Autonomous Market Intelligence</p></div></div>
       <div className="mast-status"><span className="status cyan">{crypto?'CRYPTO · INR SPOT':'INDIAN EQUITIES'}</span>
-      <span className={'status '+(live?'positive':'warning')}><i/>{ws?f.health:'DASHBOARD DISCONNECTED'}</span>
-      <span className="status cyan">PAPER · INR</span><button onClick={()=>setOpen(true)}>Connection & settings</button></div></div>
+      <span className={'status '+(live?'positive':'warning')}><i/>{hostedPreview?'HOSTED PREVIEW':ws?f.health:'DASHBOARD DISCONNECTED'}</span>
+      <span className="status cyan">PAPER · INR</span><button disabled={hostedPreview} onClick={()=>setOpen(true)}>Connection & settings</button></div></div>
+    {hostedPreview&&<div className="feed-note" role="status">
+      This hosted preview shows the dashboard layout. Market monitoring, paper trading, and wallet history are available in the local terminal.
+      <a href="http://127.0.0.1:8787/">Open local TradeGuard →</a>
+    </div>}
     <div className="intelligence">
       {[['Market monitoring',ws?data.monitoring??'CONNECTING':'DISCONNECTED'],['Exchange',data.market??'UNVERIFIED'],['IST · UTC+05:30',time(data.time)],
         ['Data source',f.label??(f.provider==='None'?'UNSELECTED':f.provider)??'—'],['Data transport',f.transport??'—'],['Market data',ws?f.health:'DISCONNECTED'],
@@ -333,21 +347,21 @@ function App() {
         .map(([label,value])=><div key={label}><small>{label}</small><strong>{value}</strong></div>)}
     </div>
     <div className="market-mode"><span>Asset class</span>
-      <button disabled={busy} aria-pressed={!crypto} onClick={()=>changeMarket('equities')}>Indian equities</button>
-      <button disabled={busy} aria-pressed={crypto} onClick={()=>changeMarket('crypto')}>Cryptocurrency · CoinDCX</button>
+      <button disabled={busy||hostedPreview} aria-pressed={!crypto} onClick={()=>changeMarket('equities')}>Indian equities</button>
+      <button disabled={busy||hostedPreview} aria-pressed={crypto} onClick={()=>changeMarket('crypto')}>Cryptocurrency · CoinDCX</button>
     </div>
     <div className="controls"><div className="buttons">
-      <button className="primary" disabled={busy} onClick={()=>command('START')}>▶ Start trading</button>
-      <button disabled={busy} onClick={()=>command('STOP')}>■ Stop trading</button>
-      <button className="danger" disabled={busy} onClick={()=>command('EMERGENCY')}>Emergency stop</button>
-      <button disabled={busy} onClick={()=>command('RESET')}>Reset demo</button>
+      <button className="primary" disabled={busy||hostedPreview} onClick={()=>command('START')}>▶ Start trading</button>
+      <button disabled={busy||hostedPreview} onClick={()=>command('STOP')}>■ Stop trading</button>
+      <button className="danger" disabled={busy||hostedPreview} onClick={()=>command('EMERGENCY')}>Emergency stop</button>
+      <button disabled={busy||hostedPreview} onClick={()=>command('RESET')}>Reset demo</button>
     </div><form className="daily-risk-controls" onSubmit={applyRisk}>
       {[['Profit target (₹)','profit'],['Loss limit (₹)','loss'],['Allocation (%)','allocationPct']].map(([label,key])=><label key={key}>{label}
-        <input type="number" min="0.01" max={key==='allocationPct'?'100':'1000000'} step="0.01" required={key==='allocationPct'}
+        <input disabled={hostedPreview} type="number" min="0.01" max={key==='allocationPct'?'100':'1000000'} step="0.01" required={key==='allocationPct'}
           value={riskValues[key]} placeholder="Disabled" onChange={e=>setRiskDraft({...riskValues,[key]:e.target.value})}/></label>)}
-      <button disabled={busy}>Apply settings</button>
+      <button disabled={busy||hostedPreview}>Apply settings</button>
     </form><span className="control-note">{data.next ? 'Next session · '+data.next.exchange+' '+dateTime.format(data.next.start)+' IST' : f.status}</span></div>
-    {!monitoring && !crypto && <div className="feed-note">{f.provider==='None'
+    {!hostedPreview && !monitoring && !crypto && <div className="feed-note">{f.provider==='None'
       ? 'Live NSE/BSE automation requires an authorized data feed. Cryptocurrency is a separate account-free mode.' : f.status}
       {!crypto&&<button onClick={()=>setOpen(true)}>Equity data settings</button>}</div>}
     {error && <div role="alert" className="alert">{error}</div>}
@@ -450,11 +464,11 @@ function App() {
         <div className="opportunity-reason">Legacy spot fees are split from recorded totals. Historical withholding was unrecorded.</div>
       </Panel>
     </div>
-    <details className="reference-widgets" onToggle={event=>setShowReference(event.currentTarget.open)}>
+    {!hostedPreview&&<details className="reference-widgets" onToggle={event=>setShowReference(event.currentTarget.open)}>
       <summary>TradingView reference widgets</summary>
       {showReference&&<><div className="market-tape"><Widget name="tape" universe={universe}/></div>
         <TradingViewDeck universe={universe} instruments={data.instruments} symbol={symbol} setSymbol={setSymbol} onStatus={()=>{}}/></>}
-    </details>
+    </details>}
     {open && <Settings data={data} close={()=>setOpen(false)} request={request}/>}
   </main>;
 }
